@@ -29,6 +29,25 @@
       gap: 10px;
       margin-bottom: 24px;
     }
+    .gps-btn {
+      padding: 14px 16px;
+      border-radius: 12px;
+      border: 1px solid rgba(255,255,255,0.2);
+      background: rgba(255,255,255,0.1);
+      color: #fff;
+      font-size: 1.2rem;
+      cursor: pointer;
+      transition: background 0.2s, transform 0.1s;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .gps-btn:hover  { background: rgba(255,255,255,0.18); }
+    .gps-btn:active { transform: scale(0.97); }
+    .gps-btn.locating { animation: pulse 1s infinite; }
+    @keyframes pulse {
+      0%,100% { opacity: 1; }
+      50%      { opacity: 0.4; }
+    }
     input[type="text"] {
       flex: 1;
       padding: 14px 18px;
@@ -54,6 +73,22 @@
     }
     button:hover  { background: #2b6cb0; }
     button:active { transform: scale(0.97); }
+
+    /* location pill shown below search when using GPS */
+    .location-pill {
+      display: none;
+      align-items: center;
+      gap: 8px;
+      background: rgba(99,179,237,0.15);
+      border: 1px solid rgba(99,179,237,0.3);
+      border-radius: 20px;
+      padding: 6px 14px;
+      font-size: 0.8rem;
+      color: #90cdf4;
+      margin-bottom: 16px;
+      width: fit-content;
+    }
+    .location-pill span { opacity: 0.7; }
 
     /* ── Error / Loader ── */
     .error {
@@ -261,9 +296,11 @@
 <div class="wrapper">
 
   <div class="search-row">
-    <input type="text" id="cityInput" placeholder="Enter city name..." autocomplete="off" />
-    <button onclick="getWeather()">Search</button>
+    <button class="gps-btn" id="gpsBtn" onclick="useMyLocation()" title="Use my current location">📍</button>
+    <input type="text" id="cityInput" placeholder="Or type a city name..." autocomplete="off" />
+    <button onclick="getWeatherByCity()">Search</button>
   </div>
+  <div class="location-pill" id="locationPill">📍 <span id="locationPillText"></span></div>
 
   <div class="error"  id="error"></div>
   <div class="loader" id="loader"><div class="spinner"></div></div>
@@ -324,12 +361,14 @@
 
 <script>
   const cityInput = document.getElementById("cityInput");
-  cityInput.addEventListener("keydown", e => { if (e.key === "Enter") getWeather(); });
+  const gpsBtn    = document.getElementById("gpsBtn");
+
+  cityInput.addEventListener("keydown", e => { if (e.key === "Enter") getWeatherByCity(); });
 
   function showEl(id, flex) { document.getElementById(id).style.display = flex ? "flex" : "block"; }
   function hideEl(id) { document.getElementById(id).style.display = "none"; }
 
-  /* ── Helpers ── */
+  /* ── Date helpers ── */
   function dateLabel(iso) {
     return new Date(iso).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
   }
@@ -356,13 +395,13 @@
   const wmoIcon = c => WMO_ICON[c] ?? "🌡️";
   const wmoDesc = c => WMO_DESC[c] ?? "—";
 
-  /* ── Temperature → colour (blue→cyan→green→yellow→red) ── */
+  /* ── Colour scale ── */
   function tempColor(t, tMin, tMax) {
     const stops = [
-      [0.00, [66,  153, 225]],   // blue   (cold)
-      [0.30, [104, 211, 145]],   // green
-      [0.60, [246, 224,  94]],   // yellow
-      [1.00, [245, 101, 101]],   // red    (hot)
+      [0.00, [66,153,225]],
+      [0.30, [104,211,145]],
+      [0.60, [246,224,94]],
+      [1.00, [245,101,101]],
     ];
     const ratio = tMax === tMin ? 0.5 : Math.max(0, Math.min(1, (t - tMin) / (tMax - tMin)));
     let lo = stops[0], hi = stops[stops.length - 1];
@@ -370,28 +409,20 @@
       if (ratio >= stops[i][0] && ratio <= stops[i+1][0]) { lo = stops[i]; hi = stops[i+1]; break; }
     }
     const span = hi[0] - lo[0] || 1;
-    const f    = (ratio - lo[0]) / span;
+    const f = (ratio - lo[0]) / span;
     const r = Math.round(lo[1][0] + f * (hi[1][0] - lo[1][0]));
     const g = Math.round(lo[1][1] + f * (hi[1][1] - lo[1][1]));
     const b = Math.round(lo[1][2] + f * (hi[1][2] - lo[1][2]));
     return `rgb(${r},${g},${b})`;
   }
 
-  /* ── Draw heatmap on a canvas ── */
+  /* ── Heatmap ── */
   function drawHeatmap(canvasId, times, maxArr, minArr, isForecast) {
     const canvas = document.getElementById(canvasId);
-    const n      = times.length;        // number of days (columns)
-    const rows   = 2;                   // Max row + Min row
-
-    // sizing
-    const cellW  = 48;
-    const cellH  = 52;
-    const labelH = 36;                  // top label area
-    const leftW  = 38;                  // left label area
-    const pad    = 6;
-
+    const n = times.length;
+    const cellW = 48, cellH = 52, labelH = 36, leftW = 38, pad = 6;
     const W = leftW + n * (cellW + pad) - pad;
-    const H = labelH + rows * (cellH + pad) - pad;
+    const H = labelH + 2 * (cellH + pad) - pad;
 
     canvas.width  = W;
     canvas.height = H;
@@ -401,98 +432,72 @@
     const ctx = canvas.getContext("2d");
     ctx.clearRect(0, 0, W, H);
 
-    // global min/max across both rows for consistent colour scale
     const all  = [...maxArr, ...minArr];
     const gMin = Math.min(...all);
     const gMax = Math.max(...all);
-
-    const rowLabels = ["Max", "Min"];
-    const data      = [maxArr, minArr];
-    const todayStr  = new Date().toISOString().slice(0, 10);
+    const rowLabels = ["Max","Min"];
+    const data = [maxArr, minArr];
+    const todayStr = new Date().toISOString().slice(0, 10);
 
     data.forEach((arr, ri) => {
-      // row label
-      ctx.font      = "bold 10px 'Segoe UI', sans-serif";
+      ctx.font = "bold 10px 'Segoe UI', sans-serif";
       ctx.fillStyle = "rgba(255,255,255,0.4)";
       ctx.textAlign = "right";
       ctx.textBaseline = "middle";
-      const ry = labelH + ri * (cellH + pad) + cellH / 2;
-      ctx.fillText(rowLabels[ri], leftW - 6, ry);
+      ctx.fillText(rowLabels[ri], leftW - 6, labelH + ri * (cellH + pad) + cellH / 2);
 
       arr.forEach((temp, ci) => {
         const x = leftW + ci * (cellW + pad);
         const y = labelH + ri * (cellH + pad);
-
-        // cell background
         ctx.fillStyle = tempColor(temp, gMin, gMax);
         roundRect(ctx, x, y, cellW, cellH, 8);
         ctx.fill();
-
-        // today highlight outline
-        if (!isForecast && times[ci] === todayStr) {
-          ctx.strokeStyle = "rgba(255,255,255,0.85)";
-          ctx.lineWidth   = 2;
+        if ((!isForecast && times[ci] === todayStr) || (isForecast && ci === 0)) {
+          ctx.strokeStyle = "rgba(255,255,255,0.8)";
+          ctx.lineWidth = 2;
           roundRect(ctx, x, y, cellW, cellH, 8);
           ctx.stroke();
         }
-        if (isForecast && ci === 0) {
-          ctx.strokeStyle = "rgba(255,255,255,0.6)";
-          ctx.lineWidth   = 2;
-          roundRect(ctx, x, y, cellW, cellH, 8);
-          ctx.stroke();
-        }
-
-        // temperature text
-        ctx.fillStyle    = "rgba(0,0,0,0.75)";
-        ctx.font         = "bold 13px 'Segoe UI', sans-serif";
-        ctx.textAlign    = "center";
+        ctx.fillStyle = "rgba(0,0,0,0.75)";
+        ctx.font = "bold 13px 'Segoe UI', sans-serif";
+        ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.fillText(`${Math.round(temp)}°`, x + cellW / 2, y + cellH / 2);
       });
     });
 
-    // column date labels (top)
     times.forEach((iso, ci) => {
-      const x   = leftW + ci * (cellW + pad) + cellW / 2;
-      const d   = new Date(iso);
-      const day = d.toLocaleDateString("en-US", { weekday: "short" });
-      const num = d.getDate();
+      const x = leftW + ci * (cellW + pad) + cellW / 2;
+      const d = new Date(iso);
       const isToday = iso === todayStr;
-
-      ctx.font      = `${isToday ? "bold" : "normal"} 10px 'Segoe UI', sans-serif`;
+      ctx.font = `${isToday ? "bold" : "normal"} 10px 'Segoe UI', sans-serif`;
       ctx.fillStyle = isToday ? "rgba(255,255,255,0.95)" : "rgba(255,255,255,0.5)";
-      ctx.textAlign    = "center";
+      ctx.textAlign = "center";
       ctx.textBaseline = "top";
-      ctx.fillText(day, x, 2);
-      ctx.font = `bold 11px 'Segoe UI', sans-serif`;
-      ctx.fillText(num, x, 16);
+      ctx.fillText(d.toLocaleDateString("en-US", { weekday: "short" }), x, 2);
+      ctx.font = "bold 11px 'Segoe UI', sans-serif";
+      ctx.fillText(d.getDate(), x, 16);
     });
   }
 
   function roundRect(ctx, x, y, w, h, r) {
     ctx.beginPath();
-    ctx.moveTo(x + r, y);
-    ctx.lineTo(x + w - r, y);
-    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
-    ctx.lineTo(x + w, y + h - r);
-    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
-    ctx.lineTo(x + r, y + h);
-    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
-    ctx.lineTo(x, y + r);
-    ctx.quadraticCurveTo(x, y, x + r, y);
-    ctx.closePath();
+    ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y);
+    ctx.quadraticCurveTo(x+w,y,x+w,y+r); ctx.lineTo(x+w,y+h-r);
+    ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h); ctx.lineTo(x+r,y+h);
+    ctx.quadraticCurveTo(x,y+h,x,y+h-r); ctx.lineTo(x,y+r);
+    ctx.quadraticCurveTo(x,y,x+r,y); ctx.closePath();
   }
 
-  /* ── Day-row list ── */
+  /* ── Day rows ── */
   function buildDayRows(containerId, times, maxArr, minArr, codes, precipArr, todayIndex) {
     const el = document.getElementById(containerId);
     el.innerHTML = "";
     times.forEach((t, i) => {
       const offset = i - todayIndex;
-      const row    = document.createElement("div");
+      const row = document.createElement("div");
       row.className = "day-row" + (offset === 1 ? " tomorrow" : "");
-      const rainHtml = precipArr
-        ? `<span class="rain">💧${Math.round(precipArr[i])}mm</span>` : "";
+      const rainHtml = precipArr ? `<span class="rain">💧${Math.round(precipArr[i])}mm</span>` : "";
       row.innerHTML = `
         <span class="day-label">${shortDay(t, offset)}</span>
         <span class="day-icon">${wmoIcon(codes[i])}</span>
@@ -504,36 +509,26 @@
     });
   }
 
-  /* ── Main fetch ── */
-  async function getWeather() {
-    const city = cityInput.value.trim();
-    if (!city) return;
-
+  /* ── Core render: takes lat/lon + display name ── */
+  async function renderWeather(lat, lon, displayName) {
     hideEl("main");
     hideEl("error");
     showEl("loader", true);
 
     try {
-      /* 1. Current — wttr.in */
-      const wttrRes = await fetch(`https://wttr.in/${encodeURIComponent(city)}?format=j1`);
-      if (!wttrRes.ok) throw new Error("city_not_found");
+      /* Current conditions — wttr.in (by lat,lon) */
+      const wttrRes = await fetch(`https://wttr.in/${lat},${lon}?format=j1`);
+      if (!wttrRes.ok) throw new Error("fetch_failed");
       const wttr = await wttrRes.json();
+      const cur  = wttr.current_condition[0];
 
-      const cur     = wttr.current_condition[0];
-      const area    = wttr.nearest_area[0];
-      const lat     = parseFloat(area.latitude);
-      const lon     = parseFloat(area.longitude);
-      const cName   = area.areaName[0].value;
-      const country = area.country[0].value;
-
-      /* 2. History + Forecast — Open-Meteo */
-      const meteoUrl =
+      /* History + Forecast — Open-Meteo */
+      const meteo = await (await fetch(
         `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
         `&daily=temperature_2m_max,temperature_2m_min,weathercode,precipitation_sum` +
-        `&past_days=7&forecast_days=7&timezone=auto`;
-
-      const meteo = await (await fetch(meteoUrl)).json();
-      const all   = meteo.daily;
+        `&past_days=7&forecast_days=7&timezone=auto`
+      )).json();
+      const all = meteo.daily;
 
       const todayStr = new Date().toISOString().slice(0, 10);
       const todayIdx = all.time.findIndex(t => t === todayStr);
@@ -551,8 +546,8 @@
       const fcCode   = all.weathercode.slice(fcStart, fcStart + 7);
       const fcPrecip = all.precipitation_sum.slice(fcStart, fcStart + 7);
 
-      /* 3. Current panel */
-      document.getElementById("cityName").textContent      = `${cName}, ${country}`;
+      /* Fill current panel */
+      document.getElementById("cityName").textContent      = displayName;
       document.getElementById("conditionText").textContent = cur.weatherDesc[0].value;
       document.getElementById("tempBig").textContent       = `${parseInt(cur.temp_C)}°C`;
       document.getElementById("feelsLike").textContent     = `${parseInt(cur.FeelsLikeC)}°C`;
@@ -560,11 +555,8 @@
       document.getElementById("windSpeed").textContent     = `${cur.windspeedKmph} km/h`;
       document.getElementById("visibility").textContent    = `${cur.visibility} km`;
 
-      /* 4. Heatmaps */
       drawHeatmap("historyHeatmap",  histTimes, histMax, histMin, false);
       drawHeatmap("forecastHeatmap", fcTimes,   fcMax,   fcMin,   true);
-
-      /* 5. Day lists */
       buildDayRows("historyList",  histTimes, histMax, histMin, histCode, null,     todayIdx);
       buildDayRows("forecastList", fcTimes,   fcMax,   fcMin,   fcCode,   fcPrecip, -1);
 
@@ -575,13 +567,104 @@
 
     } catch (err) {
       hideEl("loader");
-      const msg = err.message === "city_not_found"
-        ? `City "${cityInput.value.trim()}" not found. Try a different name.`
-        : "Network error. Please check your connection.";
-      document.getElementById("error").textContent = msg;
-      showEl("error", false);
+      showError("Could not load weather data. Please try again.");
     }
   }
+
+  /* ── Search by city name ── */
+  async function getWeatherByCity() {
+    const city = cityInput.value.trim();
+    if (!city) return;
+
+    hideEl("locationPill");
+    hideEl("main");
+    hideEl("error");
+    showEl("loader", true);
+
+    try {
+      const wttrRes = await fetch(`https://wttr.in/${encodeURIComponent(city)}?format=j1`);
+      if (!wttrRes.ok) throw new Error("city_not_found");
+      const wttr  = await wttrRes.json();
+      const area  = wttr.nearest_area[0];
+      const lat   = parseFloat(area.latitude);
+      const lon   = parseFloat(area.longitude);
+      const name  = `${area.areaName[0].value}, ${area.country[0].value}`;
+      hideEl("loader");
+      await renderWeather(lat, lon, name);
+    } catch (err) {
+      hideEl("loader");
+      showError(err.message === "city_not_found"
+        ? `City "${city}" not found. Try a different name.`
+        : "Network error. Please check your connection.");
+    }
+  }
+
+  /* ── Use device GPS location ── */
+  function useMyLocation() {
+    if (!navigator.geolocation) {
+      showError("Geolocation is not supported by your browser.");
+      return;
+    }
+
+    gpsBtn.classList.add("locating");
+    gpsBtn.title = "Locating…";
+    cityInput.value = "";
+
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        gpsBtn.classList.remove("locating");
+        gpsBtn.title = "Use my current location";
+
+        const lat = pos.coords.latitude.toFixed(4);
+        const lon = pos.coords.longitude.toFixed(4);
+
+        /* Reverse geocode with Open-Meteo geocoding API */
+        try {
+          const geoRes  = await fetch(
+            `https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lon}&format=json`
+          );
+          const geoData = await geoRes.json();
+          const city    = geoData.address.city
+                       || geoData.address.town
+                       || geoData.address.village
+                       || geoData.address.county
+                       || "Your Location";
+          const country = geoData.address.country_code?.toUpperCase() ?? "";
+          const label   = country ? `${city}, ${country}` : city;
+
+          /* Show location pill */
+          document.getElementById("locationPillText").textContent = label;
+          showEl("locationPill", true);
+
+          await renderWeather(lat, lon, label);
+        } catch {
+          /* fallback if reverse geocode fails */
+          await renderWeather(lat, lon, "Your Location");
+        }
+      },
+      (err) => {
+        gpsBtn.classList.remove("locating");
+        gpsBtn.title = "Use my current location";
+        const msgs = {
+          1: "Location access denied. Please allow location in your browser settings.",
+          2: "Unable to detect your location. Try searching by city name.",
+          3: "Location request timed out. Try again."
+        };
+        showError(msgs[err.code] ?? "Could not get your location.");
+      },
+      { timeout: 10000, maximumAge: 60000 }
+    );
+  }
+
+  function showError(msg) {
+    document.getElementById("error").textContent = msg;
+    showEl("error", false);
+  }
+
+  /* Auto-detect location on page load */
+  window.addEventListener("load", () => {
+    if (navigator.geolocation) useMyLocation();
+  });
 </script>
 </body>
 </html>
